@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>UVC Monitor Simple+</title>
+  <style>
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      color: #fff;
+      font-family: system-ui, sans-serif;
+      overflow: hidden;
+    }
+    #video {
+      position: fixed;
+      inset: 0;
+      margin: auto;
+      max-width: 100vw;
+      max-height: 100vh;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      background: #000;
+    }
+    #bar {
+      position: fixed;
+      left: 16px;
+      right: 16px;
+      top: 16px;
+      z-index: 10;
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: rgba(20,20,20,.8);
+    }
+    select, button, input {
+      min-height: 40px;
+      border: 1px solid #444;
+      border-radius: 10px;
+      background: #111;
+      color: #fff;
+      padding: 0 12px;
+      font-size: 14px;
+    }
+    #status {
+      position: fixed;
+      left: 16px;
+      bottom: 16px;
+      z-index: 10;
+      max-width: 90vw;
+      white-space: pre-wrap;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: rgba(20,20,20,.75);
+      font-size: 13px;
+      display: none; /* デフォルト非表示 */
+    }
+  </style>
+</head>
+<body>
+  <video id="video" autoplay playsinline></video>
+
+  <div id="bar">
+    <select id="videoSelect"></select>
+    <select id="audioSelect"></select>
+    <button id="refreshBtn">更新</button>
+    <button id="startBtn">開始</button>
+    <button id="stopBtn">停止</button>
+    <button id="fsBtn">全画面</button>
+    <button id="muteBtn">ミュート切替</button>
+    <button id="debugBtn">Debug OFF</button>
+    <label>音量 <input id="vol" type="range" min="0" max="1" step="0.01" value="1"></label>
+  </div>
+
+  <div id="status">未初期化</div>
+
+  <script>
+    const videoEl = document.getElementById("video");
+    const videoSelect = document.getElementById("videoSelect");
+    const audioSelect = document.getElementById("audioSelect");
+    const refreshBtn = document.getElementById("refreshBtn");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const fsBtn = document.getElementById("fsBtn");
+    const muteBtn = document.getElementById("muteBtn");
+    const debugBtn = document.getElementById("debugBtn");
+    const vol = document.getElementById("vol");
+    const statusEl = document.getElementById("status");
+
+    let currentStream = null;
+    let debugVisible = false;
+
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+    }
+
+    function appendStatus(msg) {
+      statusEl.textContent += `\n${msg}`;
+    }
+
+    function shortId(id) {
+      if (!id) return "no-id";
+      return id.length > 8 ? id.slice(-8) : id;
+    }
+
+    function deviceDisplayName(d, label) {
+      const raw = (d.label || "").trim();
+      if (raw) {
+        if (d.deviceId === "default") return `[default] ${raw}`;
+        return raw;
+      }
+      if (d.deviceId === "default") return `[default] ${label}`;
+      return `${label} (${shortId(d.deviceId)})`;
+    }
+
+    function stopCurrentStream() {
+      if (currentStream) {
+        currentStream.getTracks().forEach(t => t.stop());
+        currentStream = null;
+      }
+      videoEl.pause();
+      videoEl.srcObject = null;
+    }
+
+    function fillSelect(select, devices, label) {
+      select.innerHTML = "";
+
+      const autoOpt = document.createElement("option");
+      autoOpt.value = "";
+      autoOpt.textContent = `${label}を自動選択`;
+      select.appendChild(autoOpt);
+
+      // default を先頭、その後に実デバイス
+      const sorted = [...devices].sort((a, b) => {
+        if (a.deviceId === "default" && b.deviceId !== "default") return -1;
+        if (a.deviceId !== "default" && b.deviceId === "default") return 1;
+        return deviceDisplayName(a, label).localeCompare(deviceDisplayName(b, label), "ja");
+      });
+
+      for (const d of sorted) {
+        const opt = document.createElement("option");
+        opt.value = d.deviceId;
+        opt.textContent = deviceDisplayName(d, label);
+        select.appendChild(opt);
+      }
+
+      // default ではない実デバイスを優先選択
+      const preferred = sorted.find(d => d.deviceId && d.deviceId !== "default");
+      if (preferred) {
+        select.value = preferred.deviceId;
+      } else {
+        select.value = "";
+      }
+    }
+
+    async function unlockPermissions() {
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        s.getTracks().forEach(t => t.stop());
+        return;
+      } catch (e) {
+        appendStatus(`権限取得(video+audio)失敗: ${e.name}`);
+      }
+
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        s.getTracks().forEach(t => t.stop());
+      } catch (e) {
+        appendStatus(`権限取得(video)失敗: ${e.name}`);
+      }
+
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
+        s.getTracks().forEach(t => t.stop());
+      } catch (e) {
+        appendStatus(`権限取得(audio)失敗: ${e.name}`);
+      }
+    }
+
+    async function refreshDevices() {
+      await unlockPermissions();
+
+      // Chrome/ChromeOS で列挙反映が遅いことがあるので少し待つ
+      await new Promise(r => setTimeout(r, 150));
+
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const videos = devices.filter(d => d.kind === "videoinput");
+      const audios = devices.filter(d => d.kind === "audioinput");
+
+      fillSelect(videoSelect, videos, "映像入力");
+      fillSelect(audioSelect, audios, "音声入力");
+
+      const videoNames = videos.map(d => `- ${deviceDisplayName(d, "映像入力")} / ${d.deviceId}`).join("\n") || "(なし)";
+      const audioNames = audios.map(d => `- ${deviceDisplayName(d, "音声入力")} / ${d.deviceId}`).join("\n") || "(なし)";
+
+      setStatus(
+        `デバイス一覧更新\n` +
+        `映像入力: ${videos.length} 件\n${videoNames}\n\n` +
+        `音声入力: ${audios.length} 件\n${audioNames}`
+      );
+    }
+
+    async function startPlayback() {
+      try {
+        stopCurrentStream();
+
+        // 開始時も必ず権限更新＆再列挙
+        await refreshDevices();
+
+        const selectedVideoId = videoSelect.value;
+        const selectedAudioId = audioSelect.value;
+
+        let videoStream;
+        try {
+          videoStream = await navigator.mediaDevices.getUserMedia({
+            video: selectedVideoId
+              ? { deviceId: { ideal: selectedVideoId } }
+              : true,
+            audio: false
+          });
+        } catch (e) {
+          appendStatus(`映像取得(選択デバイス)失敗: ${e.name}`);
+          videoStream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false
+          });
+        }
+
+        let audioTracks = [];
+        try {
+          const audioStream = await navigator.mediaDevices.getUserMedia({
+            video: false,
+            audio: selectedAudioId
+              ? {
+                  deviceId: { ideal: selectedAudioId },
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false
+                }
+              : true
+          });
+          audioTracks = audioStream.getAudioTracks();
+        } catch (e) {
+          appendStatus(`音声取得失敗: ${e.name}`);
+          audioTracks = videoStream.getAudioTracks();
+        }
+
+        currentStream = new MediaStream([
+          ...videoStream.getVideoTracks(),
+          ...audioTracks
+        ]);
+
+        videoEl.srcObject = currentStream;
+        videoEl.muted = false;
+        videoEl.volume = parseFloat(vol.value);
+
+        await videoEl.play();
+
+        const vt = currentStream.getVideoTracks()[0];
+        const at = currentStream.getAudioTracks()[0];
+        const vs = vt ? vt.getSettings() : null;
+        const as = at ? at.getSettings() : null;
+
+        setStatus(
+          `再生中\n` +
+          `映像: ${vt ? vt.label : "なし"}\n` +
+          `音声: ${at ? at.label : "なし"}\n` +
+          `映像設定: ${vs ? `${vs.width || "?"}x${vs.height || "?"} @ ${vs.frameRate || "?"}fps` : "なし"}\n` +
+          `音声設定: ${as ? `${as.sampleRate || "?"}Hz / ${as.channelCount || "?"}ch` : "なし"}\n` +
+          `audioTracks: ${currentStream.getAudioTracks().length}`
+        );
+      } catch (e) {
+        console.error(e);
+        setStatus(`開始失敗\n${e.name || "Error"}\n${e.message || e}`);
+      }
+    }
+
+    refreshBtn.addEventListener("click", async () => {
+      try {
+        await refreshDevices();
+      } catch (e) {
+        setStatus(`更新失敗\n${e.name || "Error"}\n${e.message || e}`);
+      }
+    });
+
+    startBtn.addEventListener("click", startPlayback);
+
+    stopBtn.addEventListener("click", () => {
+      stopCurrentStream();
+      setStatus("停止しました");
+    });
+
+    fsBtn.addEventListener("click", async () => {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen?.();
+      }
+    });
+
+    muteBtn.addEventListener("click", () => {
+      videoEl.muted = !videoEl.muted;
+    });
+
+    debugBtn.addEventListener("click", () => {
+      debugVisible = !debugVisible;
+      statusEl.style.display = debugVisible ? "block" : "none";
+      debugBtn.textContent = debugVisible ? "Debug ON" : "Debug OFF";
+    });
+
+    vol.addEventListener("input", () => {
+      videoEl.volume = parseFloat(vol.value);
+    });
+
+    videoEl.addEventListener("loadedmetadata", () => {
+      if (videoEl.videoWidth && videoEl.videoHeight) {
+        videoEl.style.aspectRatio = `${videoEl.videoWidth} / ${videoEl.videoHeight}`;
+      }
+    });
+
+    (async () => {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setStatus("このブラウザでは getUserMedia が使えません");
+        return;
+      }
+      try {
+        await refreshDevices();
+      } catch (e) {
+        setStatus(`初期化失敗\n${e.name || "Error"}\n${e.message || e}`);
+      }
+    })();
+  </script>
+</body>
+</html>
